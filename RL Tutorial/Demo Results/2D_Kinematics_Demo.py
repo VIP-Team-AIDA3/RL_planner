@@ -1,3 +1,4 @@
+import sys
 import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
@@ -11,11 +12,123 @@ from typing import Optional
 from race_env import RaceEnv, segment_intersection
 from pathlib import Path
 
+# Make dubins_preplanner importable directly without modifying that folder.
+_DUBINS_DIR = Path(__file__).resolve().parents[2] / "dubins_preplanner"
+if str(_DUBINS_DIR) not in sys.path:
+    sys.path.insert(0, str(_DUBINS_DIR))
+from dubins import shortest_path
+from dubins_env import DubinsGateEnv
+
+_DUBINS_PLAN_CACHE = {}
+
+
+def _segment_distances(path, centers):
+    """Closest distance from each pylon center to a polyline trajectory."""
+    path, centers = np.asarray(path, dtype=float), np.asarray(centers, dtype=float)
+    if len(path) < 2:
+        return np.linalg.norm(centers - path[0], axis=-1)
+    a, ab = path[:-1, None, :], np.diff(path, axis=0)[:, None, :]
+    t = np.clip(np.sum((centers - a) * ab, axis=-1) / np.maximum(np.sum(ab * ab, axis=-1), 1e-12), 0.0, 1.0)
+    return np.linalg.norm(centers - (a + t[..., None] * ab), axis=-1).min(axis=0)
+
+
+def _sample_dubins_leg(dubins_path, ds, max_turn_rate_rad_s, v_min, v_max, lookahead_m, offset=None):
+    """Sample a DubinsPath into dense arrays for fast per-step cross-track and turn-speed lookups."""
+    shift = np.zeros(2) if offset is None else np.asarray(offset, dtype=float)
+    segs = dubins_path.segments()
+    if not segs:
+        xy = np.asarray(dubins_path.start[:2], dtype=float) + shift
+        th = float((dubins_path.start[2] + np.pi) % (2.0 * np.pi) - np.pi)
+        return dict(xy=xy[None], tangent=np.array([[np.cos(th), np.sin(th)]]), heading=np.array([th]),
+                    s_remaining=np.array([0.0]), turn_dir=np.array([0.0]), v_req=np.array([float(v_max)]),
+                    lookahead_idx=np.array([0]), radius=float(dubins_path.radius))
+
+    # Sample each line/arc segment while tracking arc length, turn direction, and required turn speed.
+    xy_l, th_l, s_l, dir_l, vreq_l, s_cur = [], [], [], [], [], 0.0
+    for i, seg in enumerate(segs):
+        local_s = np.linspace(0.0, seg.length, max(2, int(np.ceil(seg.length / ds)) + 1))[1 if i else 0:]
+        poses = seg.poses_at(local_s)
+        xy_l.append(poses[:, :2] + shift)
+        th_l.append((poses[:, 2] + np.pi) % (2.0 * np.pi) - np.pi)
+        s_l.append(s_cur + local_s)
+        dir_l.append(np.full(len(local_s), float(seg.direction)))
+        v_turn = float(np.clip(seg.radius * max_turn_rate_rad_s, v_min, v_max)) if seg.direction else np.nan
+        vreq_l.append(np.full(len(local_s), v_turn))
+        s_cur += seg.length
+
+    heading = np.concatenate(th_l)
+    s_along = np.concatenate(s_l)
+    total_len = float(s_along[-1])
+    la_idx = np.clip(np.searchsorted(s_along, np.minimum(total_len, s_along + lookahead_m)), 0, len(s_along) - 1)
+    return dict(xy=np.vstack(xy_l), tangent=np.column_stack((np.cos(heading), np.sin(heading))),
+                heading=heading, s_remaining=np.maximum(0.0, total_len - s_along),
+                turn_dir=np.concatenate(dir_l), v_req=np.concatenate(vreq_l),
+                lookahead_idx=la_idx, radius=float(dubins_path.radius))
+
+
+def _build_dubins_reference(course_path, radii, v_min, v_cruise, v_max, max_turn_rate_rad_s):
+    """Solve and cache the DP-optimal Dubins lap using DubinsGateEnv (single- or multi-radius)."""
+    resolved = str(Path(course_path).resolve())
+    radii_vals = tuple(float(r) for r in radii)
+    key = (resolved, tuple(round(r, 6) for r in radii_vals),
+           round(v_min, 4), round(v_cruise, 4), round(v_max, 4), round(max_turn_rate_rad_s, 6))
+    if key in _DUBINS_PLAN_CACHE:
+        return _DUBINS_PLAN_CACHE[key]
+
+    # Build one DubinsGateEnv per candidate radius so each leg can select its own constant turn radius.
+    envs = [
+        DubinsGateEnv(resolved, TURN_RADIUS_M=r, SAMPLE_DS_M=0.5,
+                      HEADING_OFFSETS_DEG=(-45, -22, 0, 22, 45),
+                      PYLON_PENALTY=7.0, OOB_PENALTY=35.0)
+        for r in radii_vals
+    ]
+    n_gates, n_poses = envs[0].n_gates, envs[0].P
+
+    # Score candidate radii per leg: meters for single-radius, estimated lap time for multi-radius.
+    if len(envs) == 1:
+        best_cost, best_r = envs[0].cost, np.zeros((n_gates, n_poses, n_poses), dtype=int)
+    else:
+        costs = []
+        for e, r in zip(envs, radii_vals):
+            v_turn = float(np.clip(r * max_turn_rate_rad_s, v_min, v_max))
+            penalties_m = e.cost - e.length_m
+            costs.append(np.where(np.isfinite(e.cost), e.length_m / v_turn + penalties_m / v_cruise, np.inf))
+        costs = np.stack(costs, axis=0)
+        best_r = np.argmin(costs, axis=0)
+        best_cost = np.take_along_axis(costs, best_r[None], axis=0)[0]
+
+    # Backward DP across gates 0..n_gates-1 (closing back on G1) to find the optimal lap.
+    V = np.zeros((n_gates + 1, n_poses))
+    policy = np.zeros((n_gates, n_poses), dtype=int)
+    for k in range(n_gates - 1, -1, -1):
+        tot = best_cost[k] + V[k + 1][None, :]
+        policy[k] = np.argmin(tot, axis=1)
+        V[k] = tot[np.arange(n_poses), policy[k]]
+
+    start_idx = int(np.argmin(V[0]))
+    if not np.isfinite(V[0, start_idx]):
+        raise RuntimeError(f"No collision-free Dubins lap found for {resolved} with radii {radii_vals}")
+    seq = [start_idx]
+    for k in range(n_gates):
+        seq.append(int(policy[k, seq[-1]]))
+
+    leg_radii = [radii_vals[int(best_r[k, seq[k], seq[k + 1]])] for k in range(n_gates)]
+    leg_paths = [envs[int(best_r[k, seq[k], seq[k + 1]])].leg_path(k, seq[k], seq[k + 1]) for k in range(n_gates)]
+    plan = dict(
+        gate_poses=[envs[0].poses[k][seq[k]].copy() for k in range(n_gates)],
+        leg_paths=leg_paths,
+        leg_radii=leg_radii,
+        total_length_m=float(sum(leg.length for leg in leg_paths)),
+    )
+    _DUBINS_PLAN_CACHE[key] = plan
+    return plan
+
 class PureKinematicGrid(gym.Env):
     def __init__(self, grid_size=38, v_max=8.0, a_max=4.92, grid_density=20, lambda_accel=0.0001,
     MAX_TIME=200.0, course_path= None, rewards=None, dt=0.1,
     reward_field_exponent=0.5, num_a_values=9, num_angle_values=7,
-    max_turn_rate_deg_s=30.0):
+    max_turn_rate_deg_s=30.0, course_offset=None, use_dubins=True,
+    dubins_turn_radius_m=None, dubins_corridor_m=3.0, dubins_lookahead_m=3.0):
         super().__init__()
         if (isinstance(num_angle_values, (bool, np.bool_))
                 or not isinstance(num_angle_values, (int, np.integer))
@@ -29,7 +142,7 @@ class PureKinematicGrid(gym.Env):
         self.grid_density = grid_density # how many sub lines appear between whole integer values
 
         self.v_max = v_max
-        self.v_min = 3.39  # m/s: underspeed penalty applies at or below this speed. Stall Speed
+        self.v_min = 3.39 # m/s: underspeed penalty applies at or below this speed. Stall Speed
         self.v_cruise = 4.83 # airborne starting speed m/s
         self.max_turn_rate_rad_s = np.deg2rad(max_turn_rate_deg_s)
 
@@ -69,15 +182,41 @@ class PureKinematicGrid(gym.Env):
             Path(__file__).resolve().parents[2]
             / "ros2_ws/src/pylon_2026_world/purt_course2.yaml"
         )
-        self.race_env = RaceEnv(course_path)
+        self.course_path = Path(course_path)
+        self.race_env = RaceEnv(self.course_path)
         # Inside PureKinematicGrid.__init__()
-        
 
         self.PYLONS = self.race_env.PYLONS
         self.GATES = self.race_env.GATES
         self.n_gates = self.race_env.n_gates
         self.GATE_MARGIN_M = self.race_env.GATE_MARGIN_M
         self.PYLON_FIELD_R_M = self.race_env.PYLON_FIELD_R_M
+
+        # Shift pylons (and gates, which share their arrays) so course & Dubins frames match.
+        self.course_offset = np.zeros(2) if course_offset is None else np.asarray(course_offset, dtype=float).reshape(2)
+        if np.any(self.course_offset != 0.0):
+            for pylon in self.PYLONS:
+                pylon["xy"] += self.course_offset
+
+        # Configure candidate Dubins turn radii (defaults to cruise, mid, and high-speed turns).
+        self.use_dubins = bool(use_dubins)
+        self.dubins_corridor_m = float(dubins_corridor_m)
+        self.dubins_lookahead_m = float(dubins_lookahead_m)
+        if dubins_turn_radius_m is None:
+            speeds = sorted({round(self.v_cruise, 4), round(0.5 * (self.v_cruise + self.v_max), 4),
+                             round(max(self.v_cruise, self.v_max - 0.5), 4)})
+            self.dubins_radii = tuple(float(v / self.max_turn_rate_rad_s) for v in speeds)
+        else:
+            raw_r = (dubins_turn_radius_m,) if np.ndim(dubins_turn_radius_m) == 0 else dubins_turn_radius_m
+            self.dubins_radii = tuple(float(r) for r in raw_r)
+            if not self.dubins_radii or any(r <= 0.0 for r in self.dubins_radii):
+                raise ValueError(f"dubins_turn_radius_m must contain positive values; got {self.dubins_radii!r}.")
+
+        self.dubins_plan = self.dubins_gate_poses = self.dubins_leg_paths = None
+        self.dubins_leg_radii = self.dubins_legs = self._approach_leg = None
+        if self.use_dubins:
+            self._init_dubins_reference()
+
         self.REWARDS = {
             "neutral": -2.0,
             "midpoint": 9000.0,
@@ -86,22 +225,35 @@ class PureKinematicGrid(gym.Env):
             "overspeed": -1500.0,
             "underspeed": -5.0,
             "out_of_bounds": -20000.0,
+            "crash": -20000.0,
             "reward_field": 1.0,
             "progress": 50.0,
+            "dubins_progress": 50.0,
+            "dubins_cross_track": -3.0,
+            "dubins_excess_deviation": -25.0,
+            "dubins_heading": 2.0,
+            "dubins_turn_speed_err": -10.0,
+            "dubins_turn_vel_change": -3.0,
         }
         if rewards is not None:
             self.REWARDS.update(rewards)
         self.q = 0
 
-        # Observation space, [x, y, speed, psi, gate_progress (q)]
-        lower_bounds = np.array(
-            [0.0, 0.0, self.v_min, -np.pi, 0.0], 
-            dtype=np.float32)
-        upper_bounds = np.array(
-            [self.grid_size - 1, self.grid_size - 1, self.v_max, np.pi, self.n_gates], 
-            dtype=np.float32)
+        # Observation space: [x, y, speed, psi, q] + 5 Dubins tracking features when use_dubins=True.
+        low = [0.0, 0.0, self.v_min, -np.pi, 0.0]
+        high = [self.grid_size - 1, self.grid_size - 1, self.v_max, np.pi, self.n_gates]
+        if self.use_dubins:
+            diag = float(np.hypot(self.grid_size, self.grid_size))
+            self._max_dubins_dist = float(max(2.0 * diag, self.dubins_plan["total_length_m"]))
+            self._max_cte = diag
+            self._max_speed_err = float(self.v_max - self.v_min)
+            low += [0.0, -self._max_cte, -np.pi, -1.0, -self._max_speed_err]
+            high += [self._max_dubins_dist, self._max_cte, np.pi, 1.0, self._max_speed_err]
         self.observation_space = spaces.Box(
-            low=lower_bounds, high=upper_bounds, shape=(5,), dtype=np.float32) # observation space with bounds specified above
+            low=np.array(low, dtype=np.float32),
+            high=np.array(high, dtype=np.float32),
+            shape=(len(low),), dtype=np.float32,
+        )
 
         # Bin counts are exact; turn_values contains heading rates in rad/s.
         self.accel_values = np.linspace(-self.a_max, self.a_max, self.num_a_values)
@@ -145,8 +297,72 @@ class PureKinematicGrid(gym.Env):
         self.action_history = []
         self.plot_path = []
         self._last_step_path = [self.state[:2].copy()]
+        if self.use_dubins:
+            self._build_approach_leg(self.state)
 
         return self.get_observation(), self.get_info()
+
+    def _init_dubins_reference(self):
+        """Load cached multi-radius DP Dubins lap and shift poses/legs into this grid frame."""
+        self.dubins_plan = _build_dubins_reference(
+            self.course_path, self.dubins_radii,
+            self.v_min, self.v_cruise, self.v_max, self.max_turn_rate_rad_s,
+        )
+        self.dubins_leg_paths = self.dubins_plan["leg_paths"]
+        self.dubins_leg_radii = list(self.dubins_plan["leg_radii"])
+        self.dubins_gate_poses = [
+            np.array([p[0] + self.course_offset[0], p[1] + self.course_offset[1], p[2]], dtype=float)
+            for p in self.dubins_plan["gate_poses"]
+        ]
+        self.dubins_legs = [
+            _sample_dubins_leg(leg, 0.25, self.max_turn_rate_rad_s, self.v_min, self.v_max,
+                               self.dubins_lookahead_m, offset=self.course_offset)
+            for leg in self.dubins_leg_paths
+        ]
+
+    def _build_approach_leg(self, start_state):
+        """Build the q=0 Dubins approach leg from start_state to G1's optimal crossing pose."""
+        if not self.use_dubins or not self.dubins_gate_poses:
+            self._approach_leg = None
+            return
+        start_pose = np.array([float(start_state[0]), float(start_state[1]), float(start_state[3])])
+        r_app = float(np.clip(float(start_state[2]) / self.max_turn_rate_rad_s,
+                              min(self.dubins_radii), max(self.dubins_radii)))
+        self._approach_leg = _sample_dubins_leg(
+            shortest_path(start_pose, self.dubins_gate_poses[0], r_app),
+            0.25, self.max_turn_rate_rad_s, self.v_min, self.v_max, self.dubins_lookahead_m,
+        )
+
+    def compute_dubins_metrics(self, state, q=None):
+        """Project state onto the active Dubins leg for distance, cross-track, heading, and turn speed."""
+        stage = self.q if q is None else int(q)
+        if stage == 0 and self._approach_leg is None:
+            self._build_approach_leg(state)
+        leg = self._approach_leg if stage == 0 else self.dubins_legs[(stage - 1) % self.n_gates]
+
+        # Nearest sample point on the active Dubins leg and its lookahead index.
+        pos, speed, psi = np.asarray(state[:2], dtype=float), float(state[2]), float(state[3])
+        diff = pos - leg["xy"]
+        idx = int(np.argmin(diff[:, 0] ** 2 + diff[:, 1] ** 2))
+        la_idx = int(leg["lookahead_idx"][idx])
+
+        # Signed cross-track error (+ = left of path) and wrapped heading error to lookahead tangent.
+        t_ref, d_vec = leg["tangent"][idx], diff[idx]
+        cte = float(-d_vec[0] * t_ref[1] + d_vec[1] * t_ref[0])
+        heading_err = self.wrap_angle(psi - float(leg["heading"][la_idx]))
+        dubins_dist = float(leg["s_remaining"][idx]) + abs(cte)
+
+        # Active turn takes priority; otherwise preview an upcoming turn within dubins_lookahead_m.
+        curr_dir, la_dir = float(leg["turn_dir"][idx]), float(leg["turn_dir"][la_idx])
+        in_turn = curr_dir != 0.0
+        ref_idx = idx if in_turn else (la_idx if la_dir != 0.0 else None)
+        obs_turn_dir = curr_dir if in_turn else (la_dir if ref_idx is not None else 0.0)
+        v_req = float(leg["v_req"][ref_idx]) if ref_idx is not None else float(self.v_max)
+        turn_speed_err = (speed - v_req) if ref_idx is not None else 0.0
+
+        return dict(dubins_dist=dubins_dist, cross_track_err=cte, heading_err=heading_err,
+                    turn_dir=obs_turn_dir, in_turn=in_turn, v_req=v_req,
+                    turn_speed_err=turn_speed_err, leg_radius=float(leg["radius"]))
 
     @staticmethod
     def wrap_angle(angle): # wraps all angles into the [-pi, pi) range, eg. 2pi -> 0
@@ -205,11 +421,12 @@ class PureKinematicGrid(gym.Env):
             "applied_omega_deg_s": float(np.rad2deg(omega)),
         }
 
-    #TODO: Needs to calculate and return the rewards
     def step(self, action, ignore_truncation=False):
         # Store prev state
         start_state = self.state.copy()
         prev_xy = start_state[:2].copy()
+        q_before = self.q
+        prev_dubins = self.compute_dubins_metrics(start_state, q=q_before) if self.use_dubins else None
 
         # Update pos and vel
         path, control_info = self.integrate_control_action(action)
@@ -218,7 +435,7 @@ class PureKinematicGrid(gym.Env):
         self._last_step_path = path
         new_xy = self.state[:2].copy()
 
-        # Get the commanded accel
+        # Get the commanded accel and turn rate
         a, omega = self.action_to_control[int(action)]
 
         # Converting init vel to cartesian
@@ -243,18 +460,28 @@ class PureKinematicGrid(gym.Env):
             for xy in path
         )
 
+        # Check pylon collisions along the analytical substeps and compute safety robustness.
+        pylon_dists = _segment_distances(path, [p["xy"] for p in self.PYLONS])
+        hit_pylon = bool(np.any(pylon_dists <= [p["r"] for p in self.PYLONS]))
+        pylon_robustness = self.race_env.pylon_robustness(pylon_dists)
+
         # Speed constraints
         speed = float(self.state[2])
-
         stalled = speed < self.v_min
         overspeed = speed > self.v_max
 
-        # Episode termination conditions
-        terminated = bool(
-            out_of_bounds
-            or stalled
-            or overspeed
+        # Evaluate Dubins metrics on q_before (before gate crossing) to avoid progress jumps.
+        curr_dubins = self.compute_dubins_metrics(self.state, q=q_before) if self.use_dubins else None
+
+        # Calculate step reward (including Dubins shaping) and advance self.q on gate crossing.
+        reward, reward_parts, event = self.calculate_reward(
+            accel_xy, prev_xy, new_xy, pylon_robustness, hit_pylon, out_of_bounds,
+            path=path, prev_dubins=prev_dubins, curr_dubins=curr_dubins,
+            applied_accel=a, applied_omega=omega,
         )
+
+        # Episode termination conditions
+        terminated = bool(out_of_bounds or stalled or overspeed or hit_pylon or event["lap_finished"])
 
         # Preserve the new time based episode tracking
         self.n_steps += 1
@@ -269,26 +496,46 @@ class PureKinematicGrid(gym.Env):
         self.state_history.append(self.state.copy())
         self.action_history.append(int(action))
 
-        # Return diagnostic information
+        # Return diagnostic information (including pylon, gate, and Dubins tracking metrics).
         info = self.get_info()
-
         info.update({
-            "prev_xy": prev_xy,
-            "new_xy": new_xy,
-            "out_of_bounds": out_of_bounds,
-            "stalled": stalled,
-            "overspeed": overspeed,
-            "speed_m_s": speed,
-            "course_deg": float(np.rad2deg(self.state[3])),
-            **control_info,
+            "prev_xy": prev_xy, "new_xy": new_xy,
+            "out_of_bounds": out_of_bounds, "hit_pylon": hit_pylon,
+            "min_pylon_m": float(pylon_dists.min()), "pylon_robustness": float(pylon_robustness),
+            "stalled": stalled, "overspeed": overspeed,
+            "speed_m_s": speed, "course_deg": float(np.rad2deg(self.state[3])),
+            "reward_parts": reward_parts, **control_info, **event,
         })
+        if curr_dubins is not None:
+            info.update({
+                "dubins_dist": curr_dubins["dubins_dist"],
+                "dubins_cross_track": curr_dubins["cross_track_err"],
+                "dubins_heading_err": curr_dubins["heading_err"],
+                "dubins_turn_dir": curr_dubins["turn_dir"],
+                "dubins_in_turn": curr_dubins["in_turn"],
+                "dubins_v_req": curr_dubins["v_req"],
+                "dubins_turn_speed_err": curr_dubins["turn_speed_err"],
+                "dubins_leg_radius": curr_dubins["leg_radius"],
+            })
 
-        return self.get_observation(), 0.0, terminated, truncated, info
+        return self.get_observation(), float(reward), terminated, truncated, info
 
     def get_observation(self):
         noisy_state = self.noise(self.state)
         physical_observation = self.discretize_state(noisy_state)
-        return np.concatenate((physical_observation,np.array([self.q], dtype=np.float32)))
+        base_obs = np.concatenate((physical_observation, np.array([self.q], dtype=np.float32)))
+        if not self.use_dubins:
+            return base_obs
+        # Append clipped Dubins features computed from the noisy observation (never mutates self.state).
+        m = self.compute_dubins_metrics(physical_observation, q=self.q)
+        dubins_obs = np.array([
+            np.clip(m["dubins_dist"], 0.0, self._max_dubins_dist),
+            np.clip(m["cross_track_err"], -self._max_cte, self._max_cte),
+            np.clip(m["heading_err"], -np.pi, np.pi),
+            np.clip(m["turn_dir"], -1.0, 1.0),
+            np.clip(m["turn_speed_err"], -self._max_speed_err, self._max_speed_err),
+        ], dtype=np.float32)
+        return np.concatenate((base_obs, dubins_obs))
 
     def get_info(self):
         return {"state_history": self.state_history, "action_history": self.action_history,
@@ -348,12 +595,12 @@ class PureKinematicGrid(gym.Env):
                 vec = d2 - t*d1
         return vec
 
-    def segment_proportion(self, r, agent_pos, p1, p2 ,p3, p4, Pylon_R):
-        # Proportion of segment in the pylon circle compared to total segment length
+    def segment_proportion(self, r, agent_pos, pylon_centers, Pylon_R):
+        # Proportion of segment in any pylon safety circle compared to total segment length
         r = np.asarray(r, dtype=float)
         agent_pos = np.asarray(agent_pos, dtype=float)
         start = agent_pos - r
-        centers = np.asarray([p1, p2, p3, p4], dtype=float)
+        centers = np.asarray(pylon_centers, dtype=float)
         intervals = []
         a = np.dot(r, r)
         if a == 0:
@@ -365,7 +612,7 @@ class PureKinematicGrid(gym.Env):
             c = np.dot(offset, offset) - Pylon_R**2
             discriminant = b*b - 4.0*a*c
             if discriminant < 0:
-                continue  # No intersection
+                continue # No intersection
             root = np.sqrt(discriminant)
             enter = max(0.0, (-b - root) / (2.0*a))
             leave = min(1.0, (-b + root) / (2.0*a))
@@ -405,38 +652,62 @@ class PureKinematicGrid(gym.Env):
                 return 0.0
             gate_segment = (gate["p1"], gate["p2"])
         r = self.shortest_distance_vec(state[:2], gate_segment[0], gate_segment[1], self.PYLON_FIELD_R_M)
-        proportion1, proportion2 = self.segment_proportion(r, state[:2], pylons[0]['xy'], pylons[1]['xy'], pylons[2]['xy'], pylons[3]['xy'], self.PYLON_FIELD_R_M)
+        centers = [p["xy"] for p in pylons]
+        proportion1, proportion2 = self.segment_proportion(r, state[:2], centers, self.PYLON_FIELD_R_M)
         # Keep the inverse finite when the agent is on the gate.
         distance = max(float(np.linalg.norm(r)), 1e-6)
         return float((1.0 - proportion1) * (1.0 - proportion2)
                      / distance ** self.reward_field_exponent)
 
     def calculate_reward(self, accel, start_pos, end_pos, pylon_robustness,
-                       hit_pylon, out_of_bounds, path=None):
-        """Combine kinematic penalties and race rewards, advancing gate progress."""
-        # add reward for accelerating too much as a penalty as it requires more energy for the drone 
-        # Temporarily disable the acceleration penalty during reward tuning.
-        # accel_penalty = np.sum(accel ** 2)
-
+                       hit_pylon, out_of_bounds, path=None,
+                       prev_dubins=None, curr_dubins=None,
+                       applied_accel=0.0, applied_omega=0.0):
+        """Combine kinematic penalties, Dubins path shaping, and race rewards."""
         # Physical speed: reward is evaluated before observation discretization.
         speed = float(self.state[2])
+        stalled = speed < self.v_min
+        overspeed = speed > self.v_max
         field_reward = float(self.REWARDS["reward_field"]
                              * self.reward_field(self.state, self.PYLONS))
 
         parts = {
             "neutral": float(self.REWARDS["neutral"]),
-            # "acceleration": float(-self.lambda_accel * accel_penalty),
             "pylon_field": float(self.REWARDS["pylon_field"] * max(0.0, -pylon_robustness)),
             "progress": 0.0,
+            "dubins_progress": 0.0,
+            "dubins_cross_track": 0.0,
+            "dubins_excess_deviation": 0.0,
+            "dubins_heading": 0.0,
+            "dubins_turn_speed_err": 0.0,
+            "dubins_turn_vel_change": 0.0,
             "midpoint": 0.0,
             "endpoint": 0.0,
-            "overspeed": float(self.REWARDS["overspeed"]) if speed > self.v_max else 0.0,
+            "overspeed": float(self.REWARDS["overspeed"]) if overspeed else 0.0,
             "underspeed": float(self.REWARDS["underspeed"]) if speed <= self.v_min else 0.0,
             "out_of_bounds": float(self.REWARDS["out_of_bounds"]) if out_of_bounds else 0.0,
+            "crash": float(self.REWARDS["crash"]) if (hit_pylon or stalled or overspeed) else 0.0,
             "reward_field": field_reward,
         }
         event = {"gate_index": None, "gate_name": None, "gate_u": None,
                  "lap_finished": False}
+
+        # Dubins path-following rewards: penalize off-path deviation (extra strongly outside
+        # dubins_corridor_m), reward tangent alignment, and enforce constant v_req during turns.
+        if self.use_dubins and curr_dubins is not None:
+            abs_cte = abs(curr_dubins["cross_track_err"])
+            parts["dubins_cross_track"] = float(self.REWARDS["dubins_cross_track"] * abs_cte)
+            parts["dubins_excess_deviation"] = float(
+                self.REWARDS["dubins_excess_deviation"] * max(0.0, abs_cte - self.dubins_corridor_m)
+            )
+            parts["dubins_heading"] = float(self.REWARDS["dubins_heading"] * np.cos(curr_dubins["heading_err"]))
+            if curr_dubins["in_turn"]:
+                parts["dubins_turn_speed_err"] = float(
+                    self.REWARDS["dubins_turn_speed_err"] * abs(speed - curr_dubins["v_req"])
+                )
+                parts["dubins_turn_vel_change"] = float(
+                    self.REWARDS["dubins_turn_vel_change"] * abs(float(applied_accel))
+                )
 
         if (
             not hit_pylon
@@ -447,10 +718,15 @@ class PureKinematicGrid(gym.Env):
             gate = self.gate_order()
             gate_index = self.q if self.q < self.n_gates else 0
             # Reward progress toward the current gate before advancing self.q.
-            target = (gate["p1"] + gate["p2"]) / 2
-            parts["progress"] = float(self.REWARDS["progress"] * (
-                np.linalg.norm(start_pos - target) - np.linalg.norm(end_pos - target)
-            ))
+            if self.use_dubins and prev_dubins is not None and curr_dubins is not None:
+                parts["dubins_progress"] = float(self.REWARDS["dubins_progress"] * (
+                    prev_dubins["dubins_dist"] - curr_dubins["dubins_dist"]
+                ))
+            else:
+                target = (gate["p1"] + gate["p2"]) / 2
+                parts["progress"] = float(self.REWARDS["progress"] * (
+                    np.linalg.norm(start_pos - target) - np.linalg.norm(end_pos - target)
+                ))
 
             # Check each intermediate segment of the trajectory
             crossing = None
@@ -473,8 +749,6 @@ class PureKinematicGrid(gym.Env):
                 if crossing is not None:
                     break
 
-            # above block of code used to be crossing = segment_intersection(start_pos, end_pos, gate["p1"], gate["p2"])
-            
             if crossing is not None:
                 _, u = crossing
                 event.update({"gate_index": gate_index, "gate_name": gate["name"],
@@ -577,6 +851,13 @@ class PureKinematicGrid(gym.Env):
             ))
             self.ax.annotate(pylon['name'], pylon['xy'], xytext=(5, 5),
                              textcoords='offset points', color='firebrick', zorder=5)
+        if self.use_dubins and self.dubins_legs:
+            dubins_xy = np.vstack([leg["xy"] for leg in self.dubins_legs])
+            self.ax.plot(
+                dubins_xy[:, 0], dubins_xy[:, 1],
+                color='tab:purple', linestyle='--', linewidth=1.5, alpha=0.8,
+                label='Dubins reference', zorder=3,
+            )
         self.ax.legend(loc='upper right')
 
         self.agent_circle = plt.Circle((position[0], position[1]), 0.3, color='black', alpha=0.7, zorder=5)
@@ -809,12 +1090,12 @@ if __name__ == "__main__":
             self.close(env._last_step_path[0], start[:2])
             self.close(env._last_step_path[-1], env.state[:2])
 
-        # TEST 14: Observations contain only physical state and gate progress.
+        # TEST 14: Observation matches declared Box (10-D with Dubins, 5-D without).
         def test_14_minimal_observation(self):
             observation, _ = self.env.reset(seed=42)
-            self.assertEqual(observation.shape, (5,))
+            self.assertEqual(observation.shape, (10,))
             observation, _, _, _, _ = self.env.step(self.action(2.46, -30))
-            self.assertEqual(observation.shape, (5,))
+            self.assertEqual(observation.shape, (10,))
             self.assertTrue(self.env.observation_space.contains(observation))
             self.assertEqual(observation[4], self.env.q)
 

@@ -126,8 +126,8 @@ class DubinsGateEnv(gym.Env):
             return False
         d = p2 - p1
         a, b = pts[flip], pts[flip + 1]
-        sa = np.cross(d, a - p1)
-        sb = np.cross(d, b - p1)
+        sa = d[0] * (a[:, 1] - p1[1]) - d[1] * (a[:, 0] - p1[0])
+        sb = d[0] * (b[:, 1] - p1[1]) - d[1] * (b[:, 0] - p1[0])
         x = a + (b - a) * (sa / (sa - sb))[:, None]  # where the sample segment meets the gate line
         t = (x - p1) @ d / (d @ d)
         return bool(np.any((t >= 0) & (t <= 1)))
