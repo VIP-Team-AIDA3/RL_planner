@@ -1,4 +1,4 @@
-"""Shared race-course RL code for the Demo Results notebooks (gaussian-gates.ipynb, replay.ipynb).
+"""Shared race-course RL code for the Demo Results notebooks (replay.ipynb, stl_replay.ipynb).
 
 The spec is "cross G1..Gn in order, return through G1, stay clear of the pylons, as fast as
 possible". Two of its clauses are scored as STL robustness rather than as yes/no events:
