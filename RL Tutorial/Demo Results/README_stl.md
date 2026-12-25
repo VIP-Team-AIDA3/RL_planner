@@ -196,15 +196,3 @@ jobs[3] = {
     seed=1
 }
 ```
-
-## TODO outline:
-- BHNR Window Eq, Vars, & how they're tracked/repr in our implementation — done 
-    - basic training loop ex w/ user specified values for STL_CONFIG dict + printed result + comments to clarify - done
-    - annotate the training loop myself — done
-    - figure out what the exit condition is (convergence built in from the wrapped race_env) - dsone
-    - modify the performance metrics a little (lap rate, etc...) - done
-    - paste it back in here - done
-- parameter sweep experiment setups - done
-    - setting up the parameter sweep arms w/ user defined values or ranges - done
-    - setting up experiments w/ the arm - done
-    - running experiments w/ the arm - done
