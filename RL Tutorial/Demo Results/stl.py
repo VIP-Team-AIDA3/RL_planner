@@ -10,12 +10,14 @@ __all__ = ["H_NONE", "H_NEG", "H_POS", "REWARD_MODES", "STL_REWARDS", "STL_CONFI
            "HOVER_RHO_HAT", "hover_gain_per_step", "robustness_weight",
            "STLOrderMonitor"]
 
+
 H_NONE = 0
 H_NEG = 1   # window closed with rho <= 0  (boundary counts as not satisfied)
 H_POS = 2   # window closed with rho  > 0
 
 REWARD_MODES = ("robustness", "delta")
 STL_REWARDS = {"neutral": -1, "midpoint": 1000, "endpoint": 1000, "pylon_field": -300, "stl_order": 0.1938}
+
 
 def until_robustness(rho_target, rho_avoid):
     rho_target = np.asarray(rho_target, dtype=float)
@@ -87,14 +89,14 @@ def bhnr_series(rho_target, rho_avoid, window_len=3, overlap=0):
 HOVER_RHO_HAT = 2.58
 
 def hover_gain_per_step(w, window_len, overlap, mode, rho_hat=HOVER_RHO_HAT):
-    return w * rho_hat / (window_len - overlap) if mode == "robustness" else 0.0   # delta telescopes to ~0
+    return w * rho_hat / (window_len - overlap) if mode == "robustness" else 0.0   # In delta mode becomes ~0
 
 
 def robustness_weight(f, window_len, overlap, rho_hat=HOVER_RHO_HAT):
     return f * (window_len - overlap) / rho_hat
 
 
-# Default experiment configuration.
+# Default configuration
 STL_CONFIG = {
     "mode": "robustness",
     "stl_order": round(robustness_weight(f=0.5, window_len=1, overlap=0), 4),
@@ -138,6 +140,7 @@ def validate_stl_config(config=STL_CONFIG):
 
 validate_stl_config()
 
+# Monitor class that wraps GateSequenceMonitor, which wraps the RaceEnv
 class STLOrderMonitor(GateSequenceMonitor):
     def __init__(self, env, REWARDS=STL_REWARDS,
                  r1=STL_CONFIG["r1"], r2=STL_CONFIG["r2"],

@@ -1,7 +1,19 @@
-"""Run and analyze STL sweep experiments.
+"""Run and analyze STL sweep experiments
 
-    python sweep.py run phase3 results.jsonl --workers 8
-    python sweep.py analyze results.jsonl --min-seeds 5 [--csv summary.csv]
+Running the experiments:
+- experiment_jobs()
+    - run_jobs()
+        - run_job()
+            - train()
+            - evaluate()
+python sweep.py run phase3 results.jsonl --workers 8
+
+Analyzing the experiments' results:
+- load_results()
+    - print_analysis()
+        - summarize()
+        - compare()
+python sweep.py analyze results.jsonl --min-seeds 5 [--csv summary.csv]
 """
 
 import json
@@ -23,44 +35,52 @@ __all__ = ["COURSE_PATH", "SETTINGS", "job_id", "greedy_action", "Trained", "tra
 
 COURSE_PATH = "purt_course.yaml"
 SETTINGS = {"MAX_STEPS": 400, "NOISE": 0.25, "DISCOUNT_FACTOR": 0.99, "ALPHA": 0.1, "EPSILON": 0.3,
-            "test_rollouts": 200, "episodes": 3000, "checkpoint_every": 250, "checkpoint_rollouts": 30,
+            "test_rollouts": 200, "episodes": 8000, "checkpoint_every": 250, "checkpoint_rollouts": 30,
             "CELL_SIZE": 1.0, "FIRST_STAGE": 1, "R1": 3.0, "R2": 9.5, "H_BINS": [0.0]}
 
 OPTIONAL_KEYS = ("first_stage", "label")
 
 
+# The major helpers
+
+# Assigns unique identifier to each "experiment"
 def job_id(job, default_episodes=SETTINGS["episodes"]):
     base = (f"{job['mode']}|L{job['window_len']}|ov{job['overlap']}|w{job['w']:.4g}|s{job['seed']}"
             f"|ep{job.get('episodes', default_episodes)}")
+    
     if "first_stage" in job:
         base += f"|fs{job['first_stage']}"
     if "label" in job and not job["label"]:
         base += "|nolabel"
-    return base
 
+    return base
 
 def greedy_action(Q, state, n_actions):
     return int(np.argmax(Q[state])) if state in Q else np.random.randint(n_actions)
 
-
+# Runs evaluation episodes and collects successful lap lengths and STL robustness scores
 def _rollouts(monitor, Q, n):
     laps, rho_order, rho_avoid, stl_sums = [], [], [], []
+
     for _ in range(n):
         state, _ = monitor.reset()
         stl = 0.0
+
         while True:
             state, _, done, truncated, info = monitor.step(greedy_action(Q, state, monitor.action_space.n))
             stl += info["reward_parts"]["stl_order"]
             if done or truncated:
                 break
+
         if info["lap_finished"]:
-            laps.append(len(monitor.reward_history))
+            laps.append(len(monitor.reward_history)) # lap is lenght of a lap; operates on the premise that each action (which yields a reward) results in the same distance traveled. Will have to be tweaked to fit physics
             rho_order.append(info["rho_order"])
             rho_avoid.append(info["rho_avoidance"])
             stl_sums.append(stl)
+
     return laps, rho_order, rho_avoid, stl_sums
 
-
+# Callback to preserve np randomness (fn() to execute on a seperate thread)
 def _isolated(fn):
     state = np.random.get_state()
     try:
@@ -82,11 +102,12 @@ class Trained(NamedTuple):
     ep_steps: np.ndarray
     ep_lap: np.ndarray
 
-
+# Core Q-learning training loop w/ metrics for a trained agent
 def train(job, course_path=COURSE_PATH, settings=SETTINGS):
     mode, L, ov, w, seed = job["mode"], int(job["window_len"]), int(job["overlap"]), float(job["w"]), int(job["seed"])
     episodes = int(job.get("episodes", settings["episodes"]))
     np.random.seed(seed)
+
     env = RaceEnv(course_path, CELL_SIZE_M=settings["CELL_SIZE"], MAX_STEPS=settings["MAX_STEPS"], NOISE=settings["NOISE"])
     stages_from = int(job.get("first_stage", 0 if w == 0 else settings["FIRST_STAGE"]))
     monitor = STLOrderMonitor(env, REWARDS={**STL_REWARDS, "stl_order": w}, r1=settings["R1"], r2=settings["R2"], first_stage=stages_from,
@@ -101,11 +122,13 @@ def train(job, course_path=COURSE_PATH, settings=SETTINGS):
     for ep in range(episodes):
         state, _ = monitor.reset()
         visited.add(state)
+
         while True:
             action = np.random.randint(n_actions) if np.random.random() < settings["EPSILON"] else int(np.argmax(Q[state]))
             nxt, reward, done, truncated, info = monitor.step(action)
             Q[state][action] += settings["ALPHA"] * (reward + settings["DISCOUNT_FACTOR"] * np.max(Q[nxt]) * (1 - done) - Q[state][action])
             visited.add(nxt)
+            
             parts = info["reward_parts"]
             ep_total[ep] += reward
             ep_stl[ep] += parts["stl_order"]
@@ -113,27 +136,35 @@ def train(job, course_path=COURSE_PATH, settings=SETTINGS):
             ep_pylon[ep] += parts["pylon_field"]
             ep_steps[ep] += 1
             state = nxt
+            
             if done or truncated:
                 break
+
         ep_lap[ep] = float(info["lap_finished"])
         if (ep + 1) % settings["checkpoint_every"] == 0:
             t_eval = time.perf_counter()
+
             laps = _isolated(lambda: _rollouts(monitor, Q, settings["checkpoint_rollouts"])[0])
             curve.append((ep + 1, len(laps) / settings["checkpoint_rollouts"]))
             eval_time += time.perf_counter() - t_eval
+
     train_s = time.perf_counter() - t0 - eval_time
+
+    # Returns a Trained obj
     return Trained(monitor, Q, visited, curve, train_s, ep_total, ep_stl, ep_gate, ep_pylon, ep_steps, ep_lap)
 
-
+# Evaluates the performance of the Trained obj's Q-learning policy under no noise/yes noise
 def evaluate(trained, settings=SETTINGS):
     monitor, Q = trained.monitor, trained.Q
     laps, rho_order, rho_avoid, stl_sums = _isolated(lambda: _rollouts(monitor, Q, settings["test_rollouts"]))
-    monitor.env.NOISE = 0
+
+    monitor.env.NOISE = 0 
     nf_laps, *_ = _isolated(lambda: _rollouts(monitor, Q, 1))
     monitor.env.NOISE = settings["NOISE"]
-    return {"laps": laps, "rho_order": rho_order, "rho_avoid": rho_avoid, "stl_sums": stl_sums, "nf_laps": nf_laps}
 
+    return {"laps": laps, "rho_order": rho_order, "rho_avoid": rho_avoid, "stl_sums": stl_sums, "nf_laps": nf_laps} # nf_laps = num of finished laps
 
+# Combines the returned metrics from evaluate() and train() into one overall dictionary
 def run_job(job, course_path=COURSE_PATH, settings=SETTINGS):
     mode, L, ov, w = job["mode"], int(job["window_len"]), int(job["overlap"]), float(job["w"])
     tr = train(job, course_path, settings)
@@ -144,25 +175,29 @@ def run_job(job, course_path=COURSE_PATH, settings=SETTINGS):
     stride = L - ov
     ep90 = next((e for e, rate in tr.curve if rate >= 0.9), np.nan)
     finished = bool(laps)
+
     return {
         **{k: job[k] for k in ("mode", "window_len", "overlap", "w", "seed") + OPTIONAL_KEYS if k in job},
         "episodes": len(tr.ep_steps), "stride": stride,
         "hover_gain_per_step": hover_gain_per_step(w, L, ov, mode),
         "lap_rate": len(laps) / settings["test_rollouts"],
-        "lap_steps": float(np.mean(laps)) if finished else np.nan,
+        "lap_steps": float(np.mean(laps)) if finished else np.nan, #steps = number of actions taken
         "lap_steps_min": int(np.min(laps)) if finished else np.nan,
         "lap_steps_median": float(np.median(laps)) if finished else np.nan,
         "noisefree_lap_steps": int(nf_laps[0]) if nf_laps else np.nan,
         "rho_order": float(np.mean(rho_order)) if finished else np.nan,
         "rho_order_min": float(np.min(rho_order)) if finished else np.nan,
-        "rho_avoidance": float(np.mean(rho_avoid)) if finished else np.nan,
+        "rho_avoidance": float(np.mean(rho_avoid)) if finished else np.nan, #rho_avoidance = not rho_G_k+1
         "rho_avoidance_min": float(np.min(rho_avoid)) if finished else np.nan,
         "greedy_stl_per_lap": float(np.mean(stl_sums)) if finished else np.nan,
         "train_s": tr.train_s, "train_steps": int(tr.ep_steps.sum()), "states": len(tr.visited),
         "ep_to_90": ep90, "curve": tr.curve,
-        "tr_total": float(tr.ep_total[last].mean()), "tr_stl": float(tr.ep_stl[last].mean()),
-        "tr_gate": float(tr.ep_gate[last].mean()), "tr_pylon": float(tr.ep_pylon[last].mean()),
-        "tr_neutral": float(-tr.ep_steps[last].mean()), "tr_steps": float(tr.ep_steps[last].mean()),
+        "tr_total": float(tr.ep_total[last].mean()), 
+        "tr_stl": float(tr.ep_stl[last].mean()),
+        "tr_gate": float(tr.ep_gate[last].mean()), 
+        "tr_pylon": float(tr.ep_pylon[last].mean()),
+        "tr_neutral": float(-tr.ep_steps[last].mean()), 
+        "tr_steps": float(tr.ep_steps[last].mean()),
         "tr_lap_rate": float(tr.ep_lap[last].mean()),
     }
 
@@ -187,12 +222,15 @@ def run_jobs(jobs, out_path, workers=1, log=print, course_path=COURSE_PATH, sett
         for i, job in enumerate(todo, start=1):
             finish(i, job, run_job(job, course_path, settings))
         return
+    
     from concurrent.futures import ProcessPoolExecutor, as_completed
     with ProcessPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(run_job, job, course_path, settings): job for job in todo}
         for i, fut in enumerate(as_completed(futures), start=1):
             finish(i, futures[fut], fut.result())
 
+
+# Experimental configs
 
 SEEDS_2 = (67, 123)
 SEEDS_6 = (67, 123, 42, 7, 99, 2024)
@@ -202,20 +240,27 @@ SEEDS_10 = (67, 123, 42, 7, 99, 2024, 11, 31, 58, 76)
 def rob(L, ov, f):
     return dict(mode="robustness", window_len=L, overlap=ov, w=round(robustness_weight(f, L, ov), 4))
 
-
+# All things "delta" mode remain unused in the stl_replay.ipynb implementation 
 def delta(L, ov, w):
     return dict(mode="delta", window_len=L, overlap=ov, w=w)
 
+# Clarification: hover weight for "robustness" mode (f) = STL Robustness weight for "delta" mode (w)
 
+
+# Q-learning only (q, H_t excluded), no STL reward (STL weight = 0)
 BASELINE = dict(mode="robustness", window_len=3, overlap=1, w=0)
+
+# Q-learning w/ stage label (q, num gates passed), no STL reward
 PLAIN = dict(BASELINE, first_stage=1, label=False)
+
+# Q-Learning w/ stage label and robustness label (H_t), no STL reward
 LABEL_ONLY = lambda L, ov: dict(mode="robustness", window_len=L, overlap=ov, w=0, first_stage=1)
 
 CONFIRM = [PLAIN, LABEL_ONLY(3, 1), LABEL_ONLY(1, 0),
            rob(1, 0, 0.5), rob(3, 1, 0.5), rob(6, 5, 0.5),
            delta(2, 1, 3), delta(3, 1, 3), delta(2, 1, 30)]
 
-
+# Generates the jobs for testing window lengths and overlaps (experiments)
 def phase1():
     configs = [(1, 0), (2, 1), (3, 2), (6, 5), (2, 0), (3, 1), (4, 2), (3, 0), (6, 3), (6, 0)]
     jobs = []
@@ -226,7 +271,7 @@ def phase1():
     jobs.append(dict(BASELINE, seed=42))
     return jobs
 
-
+# Generates jobs for diff reward weights and control config experiments
 def phase2():
     jobs = [dict(c, seed=s) for s in (67, 123, 42) for c in (PLAIN, LABEL_ONLY(3, 1))]
     jobs += [dict(LABEL_ONLY(1, 0), seed=s) for s in SEEDS_2]
@@ -237,27 +282,26 @@ def phase2():
             jobs += [dict(delta(L, ov, w), seed=seed) for w in (1, 10, 30)]
     return jobs
 
+# Generates jobs to confirm the selected configs over 10 seeds
+def phase3():
+    return [dict(c, seed=s) for s in SEEDS_10 for c in CONFIRM]
 
+# Generates jobs for more diff window and weight combinations experiments
 def phase4():
     trend = [rob(2, 1, 0.5), rob(3, 2, 0.5), delta(1, 0, 3), delta(3, 2, 3), delta(6, 5, 3)]
     weights = [rob(1, 0, f) for f in (0.25, 0.9, 2.0)] + [delta(2, 1, w) for w in (1, 10)]
     return [dict(c, seed=s) for s in SEEDS_6 for c in trend + weights]
 
-
+# Generates jobs for diff robustness hover weights (reward weights)
 def phase5():
     hover = [rob(1, 0, f) for f in (4, 8, 16, 32)]
     finalists = [delta(3, 2, 3), rob(1, 0, 2.0)]
     return ([dict(c, seed=s) for s in SEEDS_6 for c in hover] +
             [dict(c, seed=s) for s in SEEDS_10[6:] for c in finalists])
 
-
-def phase3():
-    return [dict(c, seed=s) for s in SEEDS_10 for c in CONFIRM]
-
-
 EXPERIMENTS = {f.__name__: f for f in (phase1, phase2, phase3, phase4, phase5)}
 
-
+# Executes the given type of experiment (phase) in EXPERIMENTS 
 def experiment_jobs(name):
     if name not in EXPERIMENTS:
         raise ValueError(f"unknown experiment {name!r}; choose one of {sorted(EXPERIMENTS)}")
@@ -269,7 +313,7 @@ METRICS = ["lap_rate", "lap_steps", "lap_steps_min", "noisefree_lap_steps", "rho
            "lap@500", "lap@1000", "lap@1500", "train_s", "train_steps", "states", "tr_stl", "tr_gate", "tr_pylon",
            "tr_neutral", "tr_total", "tr_lap_rate", "greedy_stl_per_lap", "hover_gain_per_step"]
 
-
+# curve metric measures the learning curve (episode checkpoint, lap rate over the interval btwn curr ep checkpoint and prev ep checkpoint)
 def _curve_features(curve):
     c = {int(e): r for e, r in curve}
     early = [c[e] for e in (250, 500, 750, 1000, 1250, 1500) if e in c]
